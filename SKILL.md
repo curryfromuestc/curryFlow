@@ -39,7 +39,7 @@ curryPlan 机（阿里云）      收心跳、出"机器"页；也是 109 到 ai
    - 一个仿真槽位 = 一个 L3 域（8 个物理核加超线程；L3 不足 8 核则拼同一 NUMA 节点相邻的 L3）。
    - Linux 机器的槽位都是 incus 通用容器（钉核、限内存）；Mac 不用容器，槽位是一个目录。共享机标 `"shared": true`，只占人给的份额。
    - 在 machines 仓库的 `machines.json` 里登记机器槽位和项目（`projects.<项目>.repo` 是 GitHub 地址），推 GitHub。
-2. **定验收（和人一起）。** 列阶段：名字、命令、判据。用例来自真实 bug，按改动文件的风险分级（`TIERS`）填进 `ci/accept`。
+2. **定验收（和人一起）。** 列阶段：名字、命令、判据，按改动文件的风险分级（`TIERS`）填进 `ci/accept`。
    - **共享机资源铁律**：验收和构建脚本取 CPU 和内存时，用槽位注入的 `$CF_CPUS`、`$CF_THREADS`、`$CF_MEM_GB`，或读进程自己的 `os.sched_getaffinity(0)` 与当前 cgroup 的 `memory.max`；**严禁读整机的 `/proc/meminfo` 或全局 cpuset**。
 3. **定存储。** 派生物只准在 `.build/`（`ci/accept` 每阶段前后扫描工作区，写到 `.build/` 以外直接判失败）；`.gitignore` 写 `.build/`。外部工具链与测试数据写进项目的 `deps.json`，由 `tools/provision` 按版本和 sha256 拉进机器的依赖缓存 `$CF_DEPS_CACHE`，再链到 `.build/third_party`。
 4. **生成项目文件。**
