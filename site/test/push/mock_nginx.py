@@ -17,7 +17,7 @@ class H(BaseHTTPRequestHandler):
     def route(self):
         if self.path.startswith("/api/"):
             body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) if self.command == "POST" else None
-            heads = {k: self.headers[k] for k in ("Content-Type", "User-Agent", "Cookie", "X-Notify-Key") if self.headers.get(k)}
+            heads = {k: self.headers[k] for k in ("Content-Type", "User-Agent", "Cookie", "X-Notify-Key", "X-Requested-With") if self.headers.get(k)}
             try:
                 r = opener.open(urllib.request.Request("http://127.0.0.1:8765" + self.path[4:], data=body, method=self.command, headers=heads), timeout=120)
             except urllib.error.HTTPError as e:

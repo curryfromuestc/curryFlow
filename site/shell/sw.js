@@ -1,5 +1,5 @@
 // 网络优先，断网时用缓存；接口不缓存。首页加载后会把目录里的全部页面预取进缓存。
-const CACHE = "curryplan-v13";
+const CACHE = "curryplan-v14";
 const SHELL = ["/", "/app.css", "/kit.css", "/kit.js", "/ui.css", "/ui.js", "/app.js", "/push.js", "/catalog.json", "/icon-192.png"];
 self.addEventListener("install", (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())); });
 self.addEventListener("activate", (e) => { e.waitUntil(self.clients.claim()); });

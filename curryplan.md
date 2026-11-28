@@ -71,6 +71,13 @@
 2. **独立页面手工发布**
    `bin/planpub 项目 页面名 目录 "标题" "一句话结论" [种类]`。
 
+## 删除页面
+
+首页右上的"整理"打开后，每行出现"删除"：`POST /api/page/del {url}`（要带 `X-Requested-With: curryplan`），页面目录移到
+`~/curry-site/trash/<时间>-<项目>-<页面>`，目录清单重新生成。找回：把目录移回 `/var/www/plan/<项目>/<页面>` 再跑
+`python3 gen_catalog.py`。从项目仓库同步的页面（`meta.json` 带 `source`）标"仓库页"、不能在这里删：下一次同步会重新
+发布它，要在仓库里删掉页面并从 `docs/pages.json` 去掉。
+
 ## 注册新项目
 
 `/var/www/plan/projects.json` 是 `[{"id", "name"}, …]`，顺序就是首页顺序；`id` 也是目录名。

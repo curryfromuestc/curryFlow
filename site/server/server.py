@@ -17,6 +17,9 @@ POST /ask {page, title, context, question, history} -> streams the model's answe
 GET  /push/key -> {key}: the VAPID public key a page subscribes with (Web Push; the channel is in push.py)
 POST /push/subscribe {endpoint, keys} -> stores what PushSubscription.toJSON() gave the page; /push/unsubscribe {endpoint}
 POST /push/test {endpoint} -> sends one notification to that subscription
+POST /page/del {url} -> deletes the page /<project>/<page>/ of the catalog: its directory moves to trash/<time>-<project>-<page>
+     and the catalog is rewritten; needs the X-Requested-With: curryplan header. A page published from a repository's
+     docs/ (meta.json has "source") is refused: the next sync would publish it again, so it is deleted in the repository.
 POST /notify {title, body, url?, tag?} -> sends to every subscription; needs the X-Notify-Key header (notify.key next to
      this file; nginx forwards /api/notify here like any other path, so only the key separates a local caller)
 """
@@ -67,6 +70,9 @@ TOOLS = [
 ]
 MAX_ROUNDS = 12
 BRIDGE = "http://127.0.0.1:8766/run"
+PLAN_ROOT = os.environ.get("CURRY_PLAN_ROOT", "/var/www/plan")
+TRASH = os.path.join(DATA_DIR, "trash")
+PAGE_URL = re.compile(r"/([a-z0-9_-]{1,40})/([A-Za-z0-9_-][A-Za-z0-9_.-]{0,79})/$")
 DOC_NAME = re.compile(r"/doc/([a-z0-9_-]{1,40})/?$")
 PORT = 8765
 CST = timezone(timedelta(hours=8))
@@ -431,6 +437,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.push_api("POST")
         if self.path.rstrip("/") == "/ask":
             return self.ask_post()
+        if self.path.rstrip("/") == "/page/del":
+            return self.page_del()
         m = ASK_PAGE.match(self.path)
         if m:
             return self.ask_reset(m.group(1))
@@ -477,6 +485,38 @@ class Handler(BaseHTTPRequestHandler):
             with open(HISTORY, "a", encoding="utf-8") as f:
                 f.write(json.dumps(record, ensure_ascii=False) + "\n")
             self.send_json(200, state)
+
+    def page_del(self):
+        if self.headers.get("X-Requested-With") != "curryplan":
+            return self.send_json(403, {"error": "missing X-Requested-With"})
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            url = json.loads(self.rfile.read(min(length, 1000)) or b"{}").get("url", "")
+        except ValueError:
+            url = ""
+        m = PAGE_URL.match(url if isinstance(url, str) else "")
+        if not m:
+            return self.send_json(400, {"error": "bad url"})
+        project, slug = m.groups()
+        with open(os.path.join(PLAN_ROOT, "projects.json"), encoding="utf-8") as f:
+            if project not in {p["id"] for p in json.load(f)}:
+                return self.send_json(404, {"error": "no such page"})
+        page = os.path.join(PLAN_ROOT, project, slug)
+        with lock:
+            try:
+                with open(os.path.join(page, "meta.json"), encoding="utf-8") as f:
+                    meta = json.load(f)
+            except (FileNotFoundError, NotADirectoryError):
+                return self.send_json(404, {"error": "no such page"})
+            if meta.get("source"):
+                return self.send_json(409, {"error": "这一页从仓库同步而来（%s），要在仓库里删掉它并从 docs/pages.json 去掉，否则会被重新发布" % meta["source"]})
+            os.makedirs(TRASH, exist_ok=True)
+            dest = os.path.join(TRASH, "%s-%s-%s" % (datetime.now(CST).strftime("%Y%m%d-%H%M%S"), project, slug))
+            os.rename(page, dest)
+            r = subprocess.run([sys.executable, os.path.join(PLAN_ROOT, "gen_catalog.py")], capture_output=True, text=True)
+        if r.returncode != 0:
+            return self.send_json(500, {"error": "deleted, but the catalog was not rewritten: " + r.stderr[-300:]})
+        self.send_json(200, {"trash": os.path.basename(dest)})
 
     def log_message(self, *args):
         pass

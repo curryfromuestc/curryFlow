@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""扫描 /var/www/plan/<项目>/<页面>/meta.json，写出 /var/www/plan/catalog.json（项目顺序见 projects.json）。"""
+"""扫描站点根（本文件所在目录，/var/www/plan）下的 <项目>/<页面>/meta.json，写出 catalog.json（项目顺序见 projects.json）。"""
 import json, os
-ROOT = "/var/www/plan"
+ROOT = os.path.dirname(os.path.abspath(__file__))  # it lives in the site root, /var/www/plan
 projects = json.load(open(os.path.join(ROOT, "projects.json"), encoding="utf-8"))
 pages = []
 for p in projects:

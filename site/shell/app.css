@@ -29,3 +29,7 @@ body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-a
 .push .acts button { margin-top: 8px; font: 13px var(--sans); padding: 6px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); cursor: pointer; }
 .push .acts button[data-a="on"] { background: var(--accent); border-color: var(--accent); color: var(--surface); }
 .push .acts button:disabled { opacity: .5; }
+#tidy { margin-left: auto; }
+#tidy.on { border-color: var(--accent); color: var(--accent); }
+.row .del { font: 13px var(--sans); padding: 4px 12px; border-radius: 8px; border: 1px solid var(--warn); background: var(--surface); color: var(--warn); cursor: pointer; }
+.row .del:disabled { opacity: .5; }
