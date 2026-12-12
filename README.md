@@ -24,7 +24,7 @@ site/                    curryPlan 站点本身：shell/（页面目录和公共
 
 ## 机器池
 
-先和人定好机器和槽位，再在 `~/curryflow/machines` 里：
+沿用当前任务已获准的机器和槽位，缺少授权或需要变更时先确认。在 `~/curryflow/machines` 里执行以下命令。
 
 ```sh
 flow run --machine aimax --slot p1 --project sdk --here -- ci/accept --stage func   # 等结束，退出码 = 作业的
