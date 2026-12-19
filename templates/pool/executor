@@ -26,13 +26,15 @@ On the machine:
                                      the project's to clean (its ci/accept, its make clean)
   <slot dir>/.cf/<id>/               a job's run directory: job.json, log, exit.json; removed KEEP after the end
   ~/curryflow/exec/<machine>/alerts.json   what beat found wrong with memory or swapping (wait prints it)
-The slot dir is ~/<container> for a slot with an incus container (the container mounts it at the same path) and
-~/curryflow/slots/<slot> otherwise. Git runs on the host; the command runs in the slot: through incus exec as the host
-user's uid and gid (container), or (macOS) as a launchd daemon of its own. The job's environment has the machine's
+The slot dir is the slot's "dir" (e.g. ~/curryflow/slots/<slot>) or ~/<container> when omitted. Git runs on the host;
+the command runs in the slot: through docker exec as the host user's uid and gid (container), or (macOS) as a launchd
+daemon of its own. The job's environment has the machine's
 deps cache (CF_DEPS_CACHE, mounted read-write into the containers) and the GitHub token of
 ~/.config/curryflow/github-token (GH_TOKEN, for release downloads through api.github.com), so a job fetches its
 dependencies itself where it runs. Git reaches GitHub over ssh with the host's key: on the host directly, in a
-container through the host's ~/.ssh mounted read-only at /opt/cf-ssh (GIT_SSH_COMMAND names it).
+container through the host's ~/.ssh mounted read-only at /opt/cf-ssh (GIT_SSH_COMMAND names it). A machine whose
+"proxy" in machines.json is set (host:port of an HTTP CONNECT proxy, as the slot sees it) gives its jobs http(s)_proxy
+and, in a container, an ssh that goes through it: GitHub is not reached directly from there.
 
 A job's processes are run by the supervisor, a child subreaper, so every descendant stays below it. The supervisor
 ends them (timeout, cancel file, or what is left when the command exits) by walking its own process tree and writes
@@ -666,7 +668,7 @@ def launch(job, rundir):
     waited = False
     while not os.path.exists(exit_json) and fresh(alive):
         if not waited:
-            say(f"{'incus exec ' if job.get('container') else '监管进程'}返回了（rc={rc}），监管进程还在：接着等它的结论")
+            say(f"{'docker exec ' if job.get('container') else '监管进程'}返回了（rc={rc}），监管进程还在：接着等它的结论")
             waited = True
         time.sleep(2)
     if job.get("agent"):     # (macOS) what is left in the job's coalition, and its daemon
@@ -805,12 +807,15 @@ def prepare(job, say, run, must, check):
     say(f"{req['project']}@{sha[:12]} 在 {job['machine']}/{job['slot']}：{req['cmd']}")
 
 
-def container_ssh():
+def container_ssh(proxy=None):
     """ssh in a container: the host's keys from its ~/.ssh, mounted read-only at SSH_MOUNT (make-container.sh). The
-    host's ssh config is left out (it may name a proxy or control sockets that do not exist in the container)."""
+    host's ssh config is left out (it may name a proxy or control sockets that do not exist in the container); PROXY
+    (the machine's "proxy", host:port as the container sees it) is reached through nc."""
     keys = [k for k in ("id_ed25519", "id_ecdsa", "id_rsa") if os.path.isfile(os.path.expanduser(f"~/.ssh/{k}"))]
     return shlex.join(["ssh", "-F", "none", "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes",
                        "-o", f"UserKnownHostsFile={SSH_MOUNT}/known_hosts", "-o", "StrictHostKeyChecking=accept-new",
+                       "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
+                       *(["-o", f"ProxyCommand=nc -X connect -x {proxy} %h %p"] if proxy else []),
                        *[a for k in keys for a in ("-i", f"{SSH_MOUNT}/{k}")]])
 
 
@@ -828,17 +833,18 @@ def launch_command(job, rundir, run, say):
     # In the container the job runs as the host user's uid and gid (the work directory is an id-shifted mount, so the
     # files it writes belong to the host user). The container gets a passwd entry for that uid once; when the host
     # user's name is taken there by another uid, the entry is named cf<uid>.
-    inc, c, uid, gid, user = job["incus"], job["container"], job["uid"], job["gid"], job["env"]["USER"]
+    c, uid, gid, user = job["container"], job["uid"], job["gid"], job["env"]["USER"]
+    mode = job.get("runtime_mode") or "direct"
     home = job["env"]["HOME"]
     os.makedirs(home, exist_ok=True)
     add = (f"getent passwd {uid} >/dev/null && exit 0; "
-           f"getent group {gid} >/dev/null || groupadd -g {gid} {user} || groupadd -g {gid} cf{gid}; "
+           f"getent group {gid} >/dev/null || groupadd -g {gid} {user} 2>/dev/null || groupadd -g {gid} cf{gid} 2>/dev/null || true; "
            f"n={user}; getent passwd $n >/dev/null && n=cf{uid}; "
-           f"useradd -u {uid} -g {gid} -M -d {shlex.quote(home)} -s /bin/bash $n; getent passwd {uid}")
-    if run(wrap(inc, ["exec", c, "-T", "-n", "--", "sh", "-c", add]), timeout=60):
-        raise JobError(f"容器 {c} 里没法给 uid {uid} 建用户（见日志）")
-    return wrap(inc, ["exec", c, "--user", str(uid), "--group", str(gid), "--cwd", job["dir"], "-T", "-n",
-                      "--env", f"HOME={home}", "--", "python3", me, "_sup", "--detach", rundir])
+           f"useradd -u {uid} -g {gid} -M -d {shlex.quote(home)} -s /bin/bash $n 2>/dev/null || true; getent passwd {uid}")
+    if run(wrap_docker(mode, ["exec", "-u", "0", c, "sh", "-c", add]), timeout=60):
+        raise JobError(f"Docker 容器 {c} 里没法给 uid {uid} 建用户（见日志）")
+    return wrap_docker(mode, ["exec", "-u", f"{uid}:{gid}", "-w", job["dir"], "-e", f"HOME={home}",
+                              c, "python3", me, "_sup", "--detach", rundir])
 
 
 # ---- macOS: the supervisor as a launchd agent ----------------------------------------------------------
@@ -925,9 +931,9 @@ def agent_main(rundir):
     return 1                 # the launcher ends what is left of the job by its coalition (agent_kill)
 
 
-def wrap(mode, args):
-    """incus as this process can reach it: directly, or through sg (a login older than the group membership)."""
-    return ["incus", *args] if mode == "direct" else ["sg", "incus-admin", "-c", shlex.join(["incus", *args])]
+def wrap_docker(mode, args):
+    """docker as this process can reach it: directly, or through sg docker."""
+    return ["docker", *args] if mode == "direct" else ["sg", "docker", "-c", shlex.join(["docker", *args])]
 
 
 # ---- the commands flow calls over ssh ------------------------------------------------------------------
@@ -947,13 +953,20 @@ def slot_dir(name, s):
     return os.path.expanduser(s.get("dir") or (f"~/{s['container']}" if s.get("container") else f"~/curryflow/slots/{name}"))
 
 
-def incus_mode():
-    try:
-        if subprocess.run(["incus", "list", "--format", "csv", "-c", "n"], capture_output=True, timeout=30).returncode == 0:
-            return "direct"
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    return "sg"
+def docker_mode(container):
+    if not shutil.which("docker"):
+        die(f"容器 {container} 无法启动：宿主机未安装 Docker")
+    for mode in ("direct", "sg"):
+        if mode == "sg" and not shutil.which("sg"):
+            continue
+        try:
+            r = subprocess.run(wrap_docker(mode, ["inspect", "-f", "{{.State.Running}}", container]),
+                               capture_output=True, text=True, timeout=15)
+            if r.returncode == 0 and r.stdout.strip() == "true":
+                return mode
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    die(f"Docker 容器 {container} 未运行")
 
 
 def new_id():
@@ -1041,8 +1054,19 @@ def cmd_start(a):
             token = ""
         if token:             # provision's gh: downloads
             env["GH_TOKEN"] = token
+        if m.get("proxy"):    # the machine's HTTP proxy (host:port as the slot sees it): git, provision, uv, curl
+            url = "http://" + m["proxy"]
+            env.update({"http_proxy": url, "https_proxy": url, "HTTP_PROXY": url, "HTTPS_PROXY": url,
+                        "no_proxy": "localhost,127.0.0.1,::1", "NO_PROXY": "localhost,127.0.0.1,::1"})
         if s.get("container"):
-            env["GIT_SSH_COMMAND"] = container_ssh()
+            env["GIT_SSH_COMMAND"] = container_ssh(m.get("proxy"))
+        if m.get("engine_socket"):
+            env["CURRYGPU_ENGINE_MANAGER_SOCKET"] = os.path.expanduser(str(m["engine_socket"]))
+        gpu_cfg = s.get("gpu")
+        if isinstance(gpu_cfg, (str, int)) and not isinstance(gpu_cfg, bool):
+            env["CUDA_VISIBLE_DEVICES"] = str(gpu_cfg)
+        elif gpu_cfg is False:
+            env["CUDA_VISIBLE_DEVICES"] = ""
         env.update({k: str(v).replace("~/", os.path.expanduser("~/")) for k, v in m.get("env", {}).items()})
         job = {"id": rid, "machine": a.machine, "slot": slot, "cpus": s["cpus"], "container": s.get("container"),
                "dir": slotdir, "tree": tree, "rundir": rundir, "start": int(time.time()), "env": env,
@@ -1050,7 +1074,8 @@ def cmd_start(a):
                "req": {k: req.get(k) for k in ("project", "commit", "repo", "argv", "timeout", "clean", "who")}}
         job["req"]["cmd"] = argv[0] if len(argv) == 1 else shlex.join(argv)
         if s.get("container"):
-            job["incus"] = incus_mode()
+            job["runtime"] = "docker"
+            job["runtime_mode"] = docker_mode(s["container"])
         elif DARWIN:
             job["agent"] = "cf." + rid       # the supervisor's launchd daemon: its coalition is the job's processes
         os.makedirs(rundir)

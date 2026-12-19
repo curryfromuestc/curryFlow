@@ -8,7 +8,7 @@ usage: beat --machine NAME [--print]
 
 Run every minute (cron on Linux, a launchd daemon on macOS) from a clone of the pool repository. machines.json names
 the machine's slots and the mounts to report; everything else is read from the machine: busy threads per NUMA node
-and per slot, memory, swapping, disks, GPUs, incus containers, who uses the CPUs, and the job in each slot (its run
+and per slot, memory, swapping, disks, GPUs, Docker pool containers, who uses the CPUs, and the job in each slot (its run
 directory, see executor).
 
 Alerts: a container whose memory is above 90% of its limit, a machine with less than 5% of its memory available, a
@@ -38,7 +38,9 @@ import json
 import os
 import pwd
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -192,23 +194,41 @@ def gpus():
     return out
 
 
-def containers():
-    text = run(["incus", "list", "--format", "json"], timeout=30)
+DOCKER_IDS = {}
+
+
+def docker(args, timeout=30):
+    text = run(["docker", *args], timeout=timeout)
     if not text and shutil.which("sg"):
-        text = run(["sg", "incus-admin", "-c", "incus list --format json"], timeout=30)
-    if not text:
-        return None if not shutil.which("incus") else []
+        text = run(["sg", "docker", "-c", shlex.join(["docker", *args])], timeout=timeout)
+    return text
+
+
+def docker_containers():
+    if not shutil.which("docker"):
+        return None
+    names = docker(["ps", "-aq", "--filter", "label=curryflow.slot"]).split()
+    if not names:
+        return []
+    usage = {}
+    for line in docker(["stats", "--no-stream", "--no-trunc", "--format", "{{.ID}} {{.MemUsage}} {{.PIDs}}"] + names).splitlines():
+        p = line.strip("'").split()
+        if len(p) >= 2:
+            usage[p[0]] = (mem_bytes(p[1]), int(p[-1]) if p[-1].isdigit() else None)
     out = []
-    for c in json.loads(text):
-        cfg, st = c.get("config") or {}, c.get("state") or {}
-        work = [d.get("source") for d in (c.get("expanded_devices") or {}).values()
-                if d.get("type") == "disk" and d.get("path") != "/" and d.get("readonly") != "true"]
-        out.append({"name": c["name"], "state": c.get("status"), "cpus": cfg.get("limits.cpu"),
-                    "mem_limit": cfg.get("limits.memory"), "mem_used": (st.get("memory") or {}).get("usage"),
-                    "procs": st.get("processes"), "image": cfg.get("image.description"),
-                    "gpu": any(d.get("type") == "gpu" for d in (c.get("expanded_devices") or {}).values()),
-                    "work": [w for w in work if w]})
+    for c in json.loads(docker(["inspect"] + names) or "[]"):
+        DOCKER_IDS[c["Id"]] = c["Name"].lstrip("/")
+        host, st = c.get("HostConfig") or {}, c.get("State") or {}
+        used, procs = usage.get(c["Id"], (None, None))
+        out.append({"name": c["Name"].lstrip("/"), "state": "Running" if st.get("Running") else (st.get("Status") or "").capitalize(),
+                    "cpus": host.get("CpusetCpus"), "mem_limit": str(host.get("Memory") or ""), "mem_used": used,
+                    "procs": procs, "image": (c.get("Config") or {}).get("Image"), "gpu": bool(host.get("DeviceRequests")),
+                    "work": [m["Source"] for m in c.get("Mounts") or [] if m.get("RW") and m.get("Destination") != "/"]})
     return out
+
+
+def containers():
+    return docker_containers()
 
 
 def processes():
@@ -228,12 +248,12 @@ def processes():
 
 
 def container_of(pid):
-    """The incus container a process runs in (its cgroup lxc.payload.<name>), or None."""
+    """The Docker container a process runs in, or None."""
     try:
         for line in open(f"/proc/{pid}/cgroup"):
-            m = re.search(r"/lxc\.payload\.([^/]+)", line)
-            if m:
-                return m.group(1)
+            m = re.search(r"docker[-/]([0-9a-f]{64})", line)
+            if m and m.group(1) in DOCKER_IDS:
+                return DOCKER_IDS[m.group(1)]
     except OSError:
         pass
     return None
@@ -330,13 +350,101 @@ def alerts(name, mem, boxes, rate):
     return found
 
 
+def query_engine_manager(sock_path):
+    if not sock_path or not os.path.exists(sock_path):
+        return None
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.5)
+            s.connect(sock_path)
+            s.sendall(b"STATUS\n")
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        text = data.decode("utf-8", "replace").strip()
+        if text.startswith("OK "):
+            return json.loads(text[3:])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def ensure_engine_manager(conf):
+    sock_raw = conf.get("host_engine_socket")
+    if not sock_raw:
+        return None
+    sock_path = os.path.expanduser(str(sock_raw))
+    st = query_engine_manager(sock_path)
+    if st is not None:
+        return st
+    budget = conf.get("engine_budget")
+    if not budget:
+        return None
+    os.makedirs(os.path.dirname(sock_path), exist_ok=True)
+    ctr = conf.get("engine_container")
+    if not ctr:
+        ctrs = {s.get("container") for s in (conf.get("slots") or {}).values() if s.get("container")}
+        if len(ctrs) == 1:
+            ctr = next(iter(ctrs))
+    if ctr and shutil.which("docker"):
+        cont_sock = str(conf.get("engine_socket") or "/run/curry-engine/mgr.sock")
+        uid, gid = os.getuid(), os.getgid()
+        cmd = ["exec", "-d", "-u", f"{uid}:{gid}", ctr, "sh", "-c",
+               f"test -x /opt/tools/bin/curry-engine-mgr && "
+               f"exec /opt/tools/bin/curry-engine-mgr serve --socket {shlex.quote(cont_sock)} "
+               f"--budget {int(budget)} --no-calibrate >>/run/curry-engine/mgr.log 2>&1"]
+        docker(cmd, timeout=15)
+        for _ in range(15):
+            time.sleep(0.1)
+            st = query_engine_manager(sock_path)
+            if st is not None:
+                return st
+        return None
+    candidates = []
+    if conf.get("engine_bin"):
+        candidates.append(os.path.expanduser(str(conf["engine_bin"])))
+    if conf.get("deps_cache"):
+        deps_root = os.path.dirname(os.path.expanduser(str(conf["deps_cache"])))
+        candidates.append(os.path.join(deps_root, "tools", "bin", "curry-engine-mgr"))
+    candidates.append(os.path.expanduser("~/deps/tools/bin/curry-engine-mgr"))
+    which_bin = shutil.which("curry-engine-mgr")
+    if which_bin:
+        candidates.append(which_bin)
+    mgr_bin = next((p for p in candidates if p and os.path.isfile(p) and os.access(p, os.X_OK)), None)
+    if not mgr_bin:
+        return None
+    log_path = os.path.join(os.path.dirname(sock_path), "mgr.log")
+    try:
+        with open(log_path, "ab") as lf:
+            subprocess.Popen(
+                [mgr_bin, "serve", "--socket", sock_path, "--budget", str(int(budget)), "--no-calibrate"],
+                stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        for _ in range(15):
+            time.sleep(0.1)
+            st = query_engine_manager(sock_path)
+            if st is not None:
+                return st
+    except OSError:
+        return None
+    return None
+
+
 def collect(name, conf):
     jobs = {sname: j for sname, d in conf.get("slots", {}).items() for j in [slot_job(sname, d)] if j}
     CONTAINER_OWNER.clear()
+    owners = collections.defaultdict(list)
     for sname, job in jobs.items():
         c = conf["slots"][sname].get("container")
         if c and job.get("who"):
-            CONTAINER_OWNER[c] = f"{job['who'].split(':')[0]}（{c}）"
+            tag = f"{job['who'].split(':')[0]}（{sname}）"
+            if tag not in owners[c]:
+                owners[c].append(tag)
+    for c, tags in owners.items():
+        CONTAINER_OWNER[c] = "、".join(tags)
     busy = busy_per_cpu()
     procs = processes()
     total = lambda spec: round(sum(busy.get(c, 0) for c in cpu_list(spec)), 1)
@@ -373,6 +481,9 @@ def collect(name, conf):
         "pull": pulled(), "swap_rate": rate,
     }
     beat["alerts"] = alerts(name, mem, boxes, rate)
+    em = ensure_engine_manager(conf)
+    if em is not None:
+        beat["engine_manager"] = em
     for s in beat["slots"]:
         if s["name"] in jobs:
             s["job"] = jobs[s["name"]]

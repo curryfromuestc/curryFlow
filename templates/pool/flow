@@ -25,6 +25,7 @@ entry for each) and the projects (their GitHub "repo"). On the machine itself it
 """
 import argparse
 import concurrent.futures
+import fcntl
 import getpass
 import json
 import os
@@ -116,6 +117,78 @@ def resolve(a, repo):
     die(f"{repo} 上没有 {rev}，当前目录的仓库也解析不了它")
 
 
+def colab_active():
+    path = os.path.expanduser("~/.config/colab-cli/sessions.json")
+    try:
+        data = json.load(open(path))
+        return set(data.keys()) if isinstance(data, dict) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def ensure_ephemeral(name):
+    m = machine_conf(name)
+    if not m.get("ephemeral"):
+        return
+    host = route(name)
+    ssh_cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=60", "-o", "ServerAliveInterval=15",
+               "-o", "ServerAliveCountMax=4"]
+    check = subprocess.run(
+        [*ssh_cmd, host, "test -x ~/curryflow/machines/executor && test -x /opt/tools/bin/rustc && echo READY"],
+        capture_output=True, text=True, timeout=180,
+    )
+    if check.returncode == 0 and "READY" in check.stdout:
+        subprocess.run(
+            [*ssh_cmd, host, "cat > ~/curryflow/machines/machines.json.tmp && mv ~/curryflow/machines/machines.json.tmp ~/curryflow/machines/machines.json"],
+            input=open(os.path.join(ROOT, "machines.json")).read(), text=True, capture_output=True, timeout=60,
+        )
+        return
+    note(f"初始化临时节点 {name}（同步 executor 与基础工具链）")
+    boot_rel = m.get("bootstrap") or "pool-container/bootstrap-colab.sh"
+    files = ["executor", "machines.json", boot_rel]
+    tar_cmd = ["tar", "-C", ROOT, "-cf", "-", *files]
+    tar_env = {**os.environ, "COPYFILE_DISABLE": "1"}
+    last_out = ""
+    for attempt in range(3):
+        tar_p = subprocess.Popen(tar_cmd, stdout=subprocess.PIPE, env=tar_env)
+        ssh_p = subprocess.Popen(
+            [*ssh_cmd, host, f"mkdir -p ~/curryflow/machines && tar -C ~/curryflow/machines -xf - && chmod +x ~/curryflow/machines/executor ~/curryflow/machines/{shlex.quote(boot_rel)} && bash ~/curryflow/machines/{shlex.quote(boot_rel)}"],
+            stdin=tar_p.stdout, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        )
+        tar_p.stdout.close()
+        last_out, _ = ssh_p.communicate(timeout=900)
+        tar_p.wait()
+        if ssh_p.returncode == 0:
+            return
+        if attempt < 2:
+            time.sleep(3)
+    die(f"初始化 {name} 失败：{last_out.strip()[-400:]}")
+
+
+def push_from_local_mirror(machine, project, repo, sha):
+    local_mirror = os.path.expanduser(f"~/curryflow/mirror/{project}.git")
+    os.makedirs(os.path.dirname(local_mirror), exist_ok=True)
+    with open(local_mirror + ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not os.path.isdir(local_mirror):
+            git("init", "-q", "--bare", local_mirror)
+        r = subprocess.run(["git", "-C", local_mirror, "cat-file", "-e", sha + "^{commit}"], capture_output=True)
+        if r.returncode != 0:
+            r_fetch = subprocess.run(["git", "-C", local_mirror, "fetch", "-q", "--no-tags", repo, sha], capture_output=True, text=True, timeout=300)
+            if r_fetch.returncode != 0:
+                git("-C", local_mirror, "fetch", "-q", "--no-tags", "--prune", repo, "+refs/heads/*:refs/gh/*", timeout=300)
+    code, out = remote(machine, ["mirror", "--project", project])
+    if code:
+        die(f"{machine} 上建不了 {project} 的镜像")
+    mirror = out.strip()
+    url = f"{route(machine)}:{mirror}"
+    env = {**os.environ, "GIT_SSH_COMMAND": shlex.join(SSH)}
+    r = subprocess.run(["git", "-C", local_mirror, "push", "-q", "-f", url, f"{sha}:refs/cf/job/{sha}"], env=env,
+                       capture_output=True, text=True, timeout=1800)
+    if r.returncode:
+        die(f"提交推不到 {machine} 的镜像：{r.stderr.strip()[-300:]}")
+
+
 def push(machine, project, sha):
     """The commit into the machine's mirror of the project, under refs/cf/job/<sha> (prepare drops it)."""
     code, out = remote(machine, ["mirror", "--project", project])
@@ -198,8 +271,11 @@ def cmd_run(a):
     if not 0 < a.timeout <= TIMEOUT_MAX:
         die(f"--timeout 要在 1 到 {TIMEOUT_MAX} 秒之间")
     sha, mine = resolve(a, project["repo"])
+    ensure_ephemeral(a.machine)
     if mine:
         push(a.machine, a.project, sha)
+    elif m.get("push_from_launcher"):
+        push_from_local_mirror(a.machine, a.project, project["repo"], sha)
     req = {"slot": a.slot, "project": a.project, "commit": sha, "repo": project["repo"], "argv": a.command,
            "timeout": a.timeout, "clean": a.clean, "who": who()}
     code, out = remote(a.machine, ["start", "--machine", a.machine], input=json.dumps(req), timeout=300)
@@ -271,7 +347,16 @@ def cut(text, n):
 
 
 def cmd_ls(a):
-    machines = a.machine or [m for m, c in CONF["machines"].items() if c.get("slots")]
+    if a.machine:
+        machines = a.machine
+    else:
+        active_colab = colab_active()
+        machines = [
+            m for m, c in CONF["machines"].items()
+            if c.get("slots")
+            and (not c.get("launcher") or c.get("launcher") == LAUNCHER)
+            and (not c.get("colab") or m in active_colab)
+        ]
     res = listing(machines)
     t = time.time()
     run, done, alerts, gone = [], [], [], []
@@ -293,7 +378,7 @@ def cmd_ls(a):
     table("在跑", ["id", "机器/槽位", "谁", "项目", "命令", "已跑", "最后一行"],
           [[f"{j['machine']}:{j['id']}", f"{j['machine']}/{j['slot']}", j.get("who"), j.get("project"),
             cut(j.get("cmd"), 48), span(t - (j.get("start") or t)) + ("" if j.get("running") else "（进程不在了）"),
-            cut(j.get("last"), 50)] for j in sorted(run, key=lambda j: j["id"])])
+            cut(j.get("last"), 50)] for j in sorted(run, key=lambda j: j.get("id") or "")])
     done.sort(key=lambda j: j.get("end") or 0, reverse=True)
     table("最近结束", ["id", "结论", "退出码", "用时", "机器/槽位", "项目", "命令", "最后一行"],
           [[f"{j['machine']}:{j['id']}", VERDICT.get(j["reason"], j["reason"]), j.get("code"), span(j.get("secs") or 0),
